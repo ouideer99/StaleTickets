@@ -1,0 +1,1257 @@
+"""
+Stale Tickets - standalone desktop app.
+
+Finds the Jira tickets assigned to you that have gone quiet (no new comment
+for a while) and surfaces them so nothing slips. Lives in the system tray
+with a badge count, pops a notification when something new goes quiet, and
+lets you mute or copy individual tickets.
+
+Everyone sets their own filter in Settings, so it fits any queue, not just
+one person's. Staleness is judged on the last comment, not on field edits.
+
+  Tray icon        : shows the stale count. Click to open the window.
+  Settings         : choose which tickets to watch and when they count as stale.
+  Logout           : clear saved credentials and sign in as someone else.
+  Refresh          : re-query Jira now. Replied tickets drop off the list.
+  Mute (on card)   : hide one ticket until the next working morning.
+  Copy (on card)   : copy the ticket number to the clipboard.
+
+Credentials and settings are stored in plain text at:
+  %APPDATA%\\JiraNudgeOpen\\
+Keep that folder to yourself and do not sync it anywhere.
+"""
+
+import json
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+import webbrowser
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta
+from tkinter import font as tkfont
+from tkinter import ttk
+
+import requests
+
+# optional: system tray + icon drawing. App still runs without them.
+try:
+    import pystray
+    from PIL import Image, ImageDraw, ImageFont
+    TRAY_OK = True
+except Exception:
+    TRAY_OK = False
+
+# ----------------------------------------------------------------------
+# fixed settings
+# ----------------------------------------------------------------------
+DEFAULT_SITE = "beiersdorf.atlassian.net"   # pre-filled; anyone can change it
+
+# defaults used until the person saves their own in Settings
+DEFAULT_JQL = "assignee = currentUser() AND statusCategory != Done ORDER BY updated ASC"
+DEFAULT_STALE_DAYS = 1
+DEFAULT_REFRESH_MIN = 30
+DEFAULT_MUTE_DAYS = 1        # how long the per-ticket Mute button hides a ticket
+DEFAULT_SOUND_ON = True      # coin sound on/off
+
+# age tiers: (min_days, label, text_color, chip_bg)
+AGE_TIERS = [
+    (14, "CRITICAL", "#ff4d4d", "#3d1a1a"),
+    (7, "OVERDUE", "#ff7a5c", "#3d221c"),
+    (4, "STALLING", "#ffa04d", "#3a2a18"),
+    (2, "IDLE", "#ffd24d", "#3a3418"),
+    (1, "QUIET", "#c9d16b", "#2f3318"),
+    (0, "FRESH", "#5cd6a0", "#17332a"),
+]
+
+# ----------------------------------------------------------------------
+# palette
+# ----------------------------------------------------------------------
+BG = "#14141a"
+CARD = "#1e1e26"
+CARD_HL = "#282833"
+LINE = "#2c2c38"
+TEXT = "#e8e8ee"
+MUTED = "#7a7a8c"
+ACCENT = "#7c9cff"
+DANGER = "#ff6b6b"
+GOOD = "#5cd6a0"
+FIELD_BG = "#20202a"
+
+# ----------------------------------------------------------------------
+# storage
+# ----------------------------------------------------------------------
+APPDATA = os.environ.get("APPDATA") or os.path.expanduser("~")
+CONFIG_DIR = os.path.join(APPDATA, "JiraNudgeOpen")
+CREDS_FILE = os.path.join(CONFIG_DIR, "creds.json")
+SNOOZE_FILE = os.path.join(CONFIG_DIR, "snooze.json")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
+STATS_FILE = os.path.join(CONFIG_DIR, "stats.json")
+
+
+def normalize_site(text):
+    """Turn whatever the person typed into a bare site host.
+    'https://foo.atlassian.net/', ' FOO.atlassian.net ' -> 'foo.atlassian.net'."""
+    s = (text or "").strip()
+    s = s.replace("https://", "").replace("http://", "")
+    s = s.strip().strip("/")
+    return s.lower()
+
+
+def base_url(site):
+    return f"https://{normalize_site(site)}"
+
+
+def load_creds():
+    try:
+        with open(CREDS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+        if d.get("email") and d.get("token"):
+            return d
+    except Exception:
+        pass
+    return None
+
+
+def save_creds(email, token, account_id="", display_name="", site=DEFAULT_SITE):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(CREDS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"email": email, "token": token,
+                   "account_id": account_id, "display_name": display_name,
+                   "site": normalize_site(site)}, f)
+
+
+def clear_creds():
+    try:
+        os.remove(CREDS_FILE)
+    except FileNotFoundError:
+        pass
+
+
+def load_settings():
+    try:
+        with open(SETTINGS_FILE, "r", encoding="utf-8") as f:
+            d = json.load(f)
+    except Exception:
+        d = {}
+    out = {"jql": d.get("jql", DEFAULT_JQL),
+           "stale_days": DEFAULT_STALE_DAYS,
+           "refresh_minutes": DEFAULT_REFRESH_MIN,
+           "mute_days": DEFAULT_MUTE_DAYS,
+           "sound_on": bool(d.get("sound_on", DEFAULT_SOUND_ON))}
+    try:
+        out["stale_days"] = max(0, int(d.get("stale_days", DEFAULT_STALE_DAYS)))
+    except Exception:
+        pass
+    try:
+        out["refresh_minutes"] = max(1, int(d.get("refresh_minutes", DEFAULT_REFRESH_MIN)))
+    except Exception:
+        pass
+    try:
+        md = int(d.get("mute_days", DEFAULT_MUTE_DAYS))
+        out["mute_days"] = md if md in (1, 3, 5) else DEFAULT_MUTE_DAYS
+    except Exception:
+        pass
+    return out
+
+
+def save_settings(s):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(s, f)
+
+
+def load_snoozes():
+    try:
+        with open(SNOOZE_FILE, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except Exception:
+        return {}
+
+
+def save_snoozes(snoozes):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(SNOOZE_FILE, "w", encoding="utf-8") as f:
+        json.dump(snoozes, f)
+
+
+def load_tackled():
+    try:
+        with open(STATS_FILE, "r", encoding="utf-8") as f:
+            return int(json.load(f).get("tackled", 0))
+    except Exception:
+        return 0
+
+
+def save_tackled(n):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(STATS_FILE, "w", encoding="utf-8") as f:
+        json.dump({"tackled": int(n)}, f)
+
+
+def active_snoozes(snoozes, now):
+    """Return (set_of_muted_keys, changed). Prunes expired entries in place."""
+    active = set()
+    changed = False
+    for k, v in list(snoozes.items()):
+        try:
+            until = datetime.fromisoformat(v)
+        except Exception:
+            del snoozes[k]
+            changed = True
+            continue
+        if until > now:
+            active.add(k)
+        else:
+            del snoozes[k]
+            changed = True
+    return active, changed
+
+
+# ----------------------------------------------------------------------
+# time helpers
+# ----------------------------------------------------------------------
+def parse_dt(s):
+    return datetime.strptime(s[:19], "%Y-%m-%dT%H:%M:%S")
+
+
+def next_working_morning(now):
+    """Next weekday at 09:00. Fri/Sat/Sun roll to Monday."""
+    d = now + timedelta(days=1)
+    while d.weekday() >= 5:  # Sat=5, Sun=6
+        d += timedelta(days=1)
+    return d.replace(hour=9, minute=0, second=0, microsecond=0)
+
+
+def age_style(days):
+    for threshold, label, fg, bg in AGE_TIERS:
+        if days >= threshold:
+            return label, fg, bg
+    return AGE_TIERS[-1][1], AGE_TIERS[-1][2], AGE_TIERS[-1][3]
+
+
+# ----------------------------------------------------------------------
+# Jira calls
+# ----------------------------------------------------------------------
+def verify(site, email, token):
+    """Return (True, info_dict) or (False, reason)."""
+    try:
+        r = requests.get(f"{base_url(site)}/rest/api/3/myself", auth=(email, token),
+                         headers={"Accept": "application/json"}, timeout=30)
+    except Exception as e:
+        return False, f"Could not reach Jira. Check the site URL. {e}"
+    if r.status_code == 200:
+        j = r.json()
+        return True, {"display_name": j.get("displayName", email),
+                      "account_id": j.get("accountId", "")}
+    if r.status_code == 401:
+        return False, "Email or token is wrong, expired, or revoked."
+    if r.status_code == 404:
+        return False, "Site not found. Check the Jira site URL."
+    return False, f"HTTP {r.status_code}: {r.text[:120]}"
+
+
+def run_search(site, email, token, jql, fields, max_results=100):
+    r = requests.post(
+        f"{base_url(site)}/rest/api/3/search/jql",
+        json={"jql": jql, "fields": fields, "maxResults": max_results},
+        auth=(email, token),
+        headers={"Accept": "application/json"},
+        timeout=30,
+    )
+    return r
+
+
+def latest_comment(site, email, token, key):
+    """Return (created_dt or None, author_name or None, author_id or None)."""
+    try:
+        r = requests.get(
+            f"{base_url(site)}/rest/api/3/issue/{key}/comment",
+            params={"orderBy": "-created", "maxResults": 1},
+            auth=(email, token),
+            headers={"Accept": "application/json"},
+            timeout=30,
+        )
+        r.raise_for_status()
+        comments = r.json().get("comments", [])
+        if not comments:
+            return None, None, None
+        c = comments[0]
+        author = c.get("author", {})
+        return parse_dt(c["created"]), author.get("displayName"), author.get("accountId")
+    except Exception:
+        return None, None, None
+
+
+def _judge_issue(issue, site, email, token, my_id, stale_days, now):
+    """Turn one issue into a stale-ticket dict, or None if not stale."""
+    f = issue["fields"]
+    key = issue["key"]
+    c_dt, c_name, c_id = latest_comment(site, email, token, key)
+
+    if c_dt is not None:
+        ref = c_dt
+        if c_id and my_id and c_id == my_id:
+            waiting = "you replied"
+        elif c_name:
+            waiting = f"{c_name} replied"
+        else:
+            waiting = "last reply"
+    else:
+        ref = parse_dt(f["created"])
+        waiting = "no comments yet"
+
+    days = (now - ref).days
+    if days < stale_days:
+        return None
+
+    return {
+        "key": key,
+        "summary": f["summary"],
+        "status": f["status"]["name"],
+        "days": days,
+        "waiting": waiting,
+        "url": f"{base_url(site)}/browse/{key}",
+    }
+
+
+def fetch_stale(site, email, token, my_id, jql, stale_days):
+    """Candidates from the person's JQL, then judged on last comment age.
+
+    The per-ticket comment lookups run in parallel so a large queue (dozens
+    of tickets) still returns in a couple of seconds instead of stalling.
+    """
+    r = run_search(site, email, token, jql, ["summary", "status", "created", "updated"])
+    r.raise_for_status()
+
+    issues = r.json().get("issues", [])
+    now = datetime.now()
+    if not issues:
+        return []
+
+    out = []
+    workers = min(12, len(issues))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = [pool.submit(_judge_issue, iss, site, email, token, my_id, stale_days, now)
+                   for iss in issues]
+        for fut in futures:
+            res = fut.result()
+            if res:
+                out.append(res)
+
+    out.sort(key=lambda t: t["days"], reverse=True)
+    return out
+
+
+# ----------------------------------------------------------------------
+# icons
+# ----------------------------------------------------------------------
+def resource_path(name):
+    """Find a bundled file whether running as a script or a PyInstaller exe."""
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.abspath(__file__)))
+    return os.path.join(base, name)
+
+
+def _load_font(size):
+    for name in ("segoeuib.ttf", "arialbd.ttf", "arial.ttf"):
+        try:
+            return ImageFont.truetype(name, size)
+        except Exception:
+            continue
+    return ImageFont.load_default()
+
+
+def _base_icon(size):
+    try:
+        img = Image.open(resource_path("icon.ico")).convert("RGBA")
+        return img.resize((size, size), Image.LANCZOS)
+    except Exception:
+        return None
+
+
+def make_tray_image(count):
+    size = 64
+    base = _base_icon(size)
+    if base is None:
+        base = Image.new("RGBA", (size, size), (0, 0, 0, 0))
+        d0 = ImageDraw.Draw(base)
+        fill = (124, 156, 255, 255) if count > 0 else (92, 214, 160, 255)
+        d0.ellipse([2, 2, size - 2, size - 2], fill=fill)
+
+    if count <= 0:
+        return base
+
+    d = ImageDraw.Draw(base)
+    text = str(count) if count < 100 else "99+"
+    diam = 30 if len(text) == 1 else 38
+    x1, y1 = size - diam - 1, 1
+    x2, y2 = size - 1, diam + 1
+    d.ellipse([x1, y1, x2, y2], fill=(224, 60, 60, 255))
+    font = _load_font(int(diam * (0.62 if len(text) == 1 else 0.5)))
+    bbox = d.textbbox((0, 0), text, font=font)
+    w, h = bbox[2] - bbox[0], bbox[3] - bbox[1]
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    d.text((cx - w / 2 - bbox[0], cy - h / 2 - bbox[1]),
+           text, font=font, fill=(255, 255, 255, 255))
+    return base
+
+
+# ----------------------------------------------------------------------
+# app
+# ----------------------------------------------------------------------
+class App:
+    def __init__(self, root):
+        self.root = root
+        creds = load_creds()
+        self.email = creds["email"] if creds else None
+        self.token = creds["token"] if creds else None
+        self.my_id = creds.get("account_id", "") if creds else ""
+        self.site = creds.get("site", DEFAULT_SITE) if creds else DEFAULT_SITE
+
+        s = load_settings()
+        self.jql = s["jql"]
+        self.stale_days = s["stale_days"]
+        self.refresh_minutes = s["refresh_minutes"]
+        self.mute_days = s["mute_days"]
+        self.sound_on = s["sound_on"]
+
+        self.results_q = queue.Queue()
+        self.cmd_q = queue.Queue()
+        self.loading = False
+        self.first_load = True
+        self.prev_keys = set()
+        self.last_tickets = []
+
+        self.tackled = load_tackled()
+        self.apple_canvas = None
+        self.apple_body = None
+        self.apple_label = None
+        self.apple_frames = []
+        self.apple_rest = None
+        self.apple_glow = None
+        self._pil_frame0 = None
+        self.count_label = None
+
+        self.refresh_btn = None
+        self.status = None
+        self.list_inner = None
+        self.tray = None
+
+        root.title("Stale Tickets")
+        root.configure(bg=BG)
+        root.geometry("800x680")
+        root.minsize(580, 460)
+        root.protocol("WM_DELETE_WINDOW", self.on_close)
+
+        self.f_title = tkfont.Font(family="Segoe UI", size=16, weight="bold")
+        self.f_sub = tkfont.Font(family="Segoe UI", size=9)
+        self.f_key = tkfont.Font(family="Consolas", size=11, weight="bold")
+        self.f_mono = tkfont.Font(family="Consolas", size=10)
+        self.f_body = tkfont.Font(family="Segoe UI", size=10)
+        self.f_chip = tkfont.Font(family="Segoe UI", size=8, weight="bold")
+        self.f_mini = tkfont.Font(family="Segoe UI", size=8, weight="bold")
+        self.f_btn = tkfont.Font(family="Segoe UI", size=10, weight="bold")
+        self.f_score = tkfont.Font(family="Segoe UI", size=15, weight="bold")
+        self.f_big = tkfont.Font(family="Segoe UI", size=13)
+
+        if TRAY_OK:
+            self.setup_tray()
+
+        if self.email and self.token:
+            self.show_main()
+        else:
+            self.show_login()
+
+        self.root.after(150, self.poll)
+        self.schedule_auto()
+        # dark title bar first (it repaints the frame), then the icon after,
+        # so the repaint doesn't wipe the title-bar icon
+        self.root.after(10, self._dark_titlebar)
+        self.root.after(120, self._set_window_icon)
+
+    # -- window icon --------------------------------------------------
+    def _scroll_style(self):
+        if getattr(self, "_scroll_style_done", False):
+            return "Dark.Vertical.TScrollbar"
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")   # clam is a drawn theme, so colors apply
+        except Exception:
+            pass
+        style.configure("Dark.Vertical.TScrollbar",
+                        background=CARD_HL, troughcolor=BG, bordercolor=BG,
+                        arrowcolor=MUTED, relief="flat")
+        style.map("Dark.Vertical.TScrollbar",
+                  background=[("active", ACCENT)])
+        self._scroll_style_done = True
+        return "Dark.Vertical.TScrollbar"
+
+    def _dark_titlebar(self):
+        """Ask Windows to draw the title bar in dark mode."""
+        try:
+            import ctypes
+            hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
+            val = ctypes.c_int(1)
+            for attr in (20, 19):  # 20 = Win11/Win10 20H1+, 19 = older builds
+                res = ctypes.windll.dwmapi.DwmSetWindowAttribute(
+                    hwnd, attr, ctypes.byref(val), ctypes.sizeof(val))
+                if res == 0:
+                    break
+            # nudge a repaint so it applies without needing a resize
+            self.root.wm_attributes("-alpha", 0.99)
+            self.root.wm_attributes("-alpha", 1.0)
+        except Exception:
+            pass
+
+    def _set_window_icon(self):
+        # Note: iconphoto's first arg must be False, or Windows ignores the
+        # small (title-bar) image and the slot can render blank.
+        try:
+            from PIL import Image as PImage, ImageTk
+            src = PImage.open(resource_path("icon.ico")).convert("RGBA")
+            self._icon_small = ImageTk.PhotoImage(src.resize((16, 16), PImage.LANCZOS))
+            self._icon_large = ImageTk.PhotoImage(src.resize((32, 32), PImage.LANCZOS))
+            self.root.iconphoto(False, self._icon_large, self._icon_small)
+        except Exception:
+            pass
+
+    # -- tray ---------------------------------------------------------
+    def setup_tray(self):
+        menu = pystray.Menu(
+            pystray.MenuItem("Show Stale Tickets",
+                             lambda i, it: self.cmd_q.put("show"), default=True),
+            pystray.MenuItem("Refresh now",
+                             lambda i, it: self.cmd_q.put("refresh")),
+            pystray.MenuItem("Quit",
+                             lambda i, it: self.cmd_q.put("quit")),
+        )
+        self.tray = pystray.Icon("StaleTickets", make_tray_image(0), "Stale Tickets", menu)
+        threading.Thread(target=self.tray.run, daemon=True).start()
+
+    def update_tray(self, count):
+        if not self.tray:
+            return
+        try:
+            self.tray.icon = make_tray_image(count)
+            self.tray.title = f"Stale Tickets  -  {count} stale"
+        except Exception:
+            pass
+
+    def notify_new(self, new_tickets):
+        if not self.tray or not new_tickets:
+            return
+        keys = ", ".join(t["key"] for t in new_tickets[:4])
+        extra = "" if len(new_tickets) <= 4 else f"  +{len(new_tickets) - 4} more"
+        try:
+            self.tray.notify(f"{keys}{extra}", "Tickets went quiet")
+        except Exception:
+            pass
+
+    # -- generic widgets ----------------------------------------------
+    def clear_root(self):
+        for w in self.root.winfo_children():
+            w.destroy()
+
+    def flat_button(self, parent, text, command, bg=ACCENT, fg="#0f0f14", hover="#95b0ff"):
+        b = tk.Label(parent, text=text, font=self.f_btn, bg=bg, fg=fg,
+                     padx=20, pady=8, cursor="hand2")
+        b.bind("<Button-1>", lambda e: command())
+        b.bind("<Enter>", lambda e: b.configure(bg=hover))
+        b.bind("<Leave>", lambda e: b.configure(bg=bg))
+        return b
+
+    def mini_button(self, parent, text, command):
+        b = tk.Label(parent, text=text, font=self.f_mini, bg=CARD, fg=MUTED,
+                     padx=8, pady=3, cursor="hand2")
+        if command:
+            b.bind("<Button-1>", lambda e: command())
+        b.bind("<Enter>", lambda e: b.configure(fg=TEXT))
+        b.bind("<Leave>", lambda e: b.configure(fg=MUTED))
+        return b
+
+    def entry(self, parent, textvar, width=44, show=None):
+        e = tk.Entry(parent, textvariable=textvar, font=self.f_body, width=width,
+                     show=show, bg=FIELD_BG, fg=TEXT, insertbackground=TEXT,
+                     relief="flat", highlightthickness=1,
+                     highlightbackground=LINE, highlightcolor=ACCENT)
+        return e
+
+    # -- login --------------------------------------------------------
+    def show_login(self):
+        self.clear_root()
+        wrap = tk.Frame(self.root, bg=BG)
+        wrap.place(relx=0.5, rely=0.5, anchor="center")
+
+        tk.Label(wrap, text="Sign in to Jira", font=self.f_title, bg=BG, fg=TEXT).pack(anchor="w")
+        tk.Label(wrap, text="Enter your Jira site and Atlassian login.",
+                 font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w", pady=(2, 20))
+
+        tk.Label(wrap, text="Jira site", font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w")
+        site_var = tk.StringVar(value=self.site or DEFAULT_SITE)
+        site_e = self.entry(wrap, site_var)
+        site_e.pack(ipady=6, pady=(4, 2))
+        tk.Label(wrap, text="e.g. yourcompany.atlassian.net", font=self.f_sub,
+                 bg=BG, fg=MUTED).pack(anchor="w", pady=(0, 12))
+
+        tk.Label(wrap, text="Email", font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w")
+        email_var = tk.StringVar(value=self.email or "")
+        email_e = self.entry(wrap, email_var)
+        email_e.pack(ipady=6, pady=(4, 14))
+
+        tk.Label(wrap, text="API token", font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w")
+        token_var = tk.StringVar()
+        token_e = self.entry(wrap, token_var, show="\u2022")
+        token_e.pack(ipady=6, pady=(4, 6))
+
+        show_var = tk.IntVar(value=0)
+        tk.Checkbutton(wrap, text="show token", variable=show_var,
+                       command=lambda: token_e.config(show="" if show_var.get() else "\u2022"),
+                       font=self.f_sub, bg=BG, fg=MUTED, selectcolor=FIELD_BG,
+                       activebackground=BG, activeforeground=TEXT,
+                       borderwidth=0, highlightthickness=0).pack(anchor="w")
+
+        link = tk.Label(wrap, text="Create a token at id.atlassian.com",
+                        font=self.f_sub, bg=BG, fg=ACCENT, cursor="hand2")
+        link.pack(anchor="w", pady=(2, 14))
+        link.bind("<Button-1>",
+                  lambda e: webbrowser.open("https://id.atlassian.com/manage-profile/security/api-tokens"))
+
+        err = tk.Label(wrap, text="", font=self.f_sub, bg=BG, fg=DANGER,
+                       wraplength=360, justify="left")
+        err.pack(anchor="w")
+
+        def attempt():
+            site = normalize_site(site_var.get())
+            email = email_var.get().strip()
+            token = token_var.get().strip()
+            if not site or not email or not token:
+                err.config(text="Fill in all three fields.")
+                return
+            btn.config(text="Checking...")
+            self.root.update_idletasks()
+            ok, info = verify(site, email, token)
+            if ok:
+                save_creds(email, token, info["account_id"], info["display_name"], site)
+                self.email, self.token, self.my_id = email, token, info["account_id"]
+                self.site = site
+                self.first_load = True
+                self.prev_keys = set()
+                self.show_main()
+            else:
+                btn.config(text="Connect")
+                err.config(text=info)
+
+        btn = self.flat_button(wrap, "Connect", attempt)
+        btn.pack(anchor="w", pady=(10, 0))
+        self.root.bind("<Return>", lambda e: attempt())
+        site_e.focus_set()
+
+    # -- settings -----------------------------------------------------
+    def show_settings(self):
+        self.clear_root()
+        self.root.unbind("<Return>")
+
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill="x", padx=24, pady=(20, 0))
+        tk.Label(header, text="Settings", font=self.f_title, bg=BG, fg=TEXT).pack(side="left")
+        self.flat_button(header, "Back", self.show_main,
+                         bg=CARD, fg=MUTED, hover=CARD_HL).pack(side="right")
+
+        tk.Frame(self.root, bg=LINE, height=1).pack(fill="x", padx=24, pady=(14, 0))
+
+        wrap = tk.Frame(self.root, bg=BG)
+        wrap.pack(fill="both", expand=True, padx=24, pady=(16, 20))
+
+        # Jira site
+        tk.Label(wrap, text="Jira site", font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w")
+        site_var = tk.StringVar(value=self.site)
+        self.entry(wrap, site_var, width=40).pack(anchor="w", ipady=4, pady=(4, 2))
+        tk.Label(wrap, text="Changing this signs you out so you can log in to the new site.",
+                 font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w", pady=(0, 14))
+
+        # JQL
+        tk.Label(wrap, text="Which tickets to watch (JQL)",
+                 font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w")
+        jql_text = tk.Text(wrap, height=5, font=self.f_mono, wrap="word",
+                           bg=FIELD_BG, fg=TEXT, insertbackground=TEXT, relief="flat",
+                           highlightthickness=1, highlightbackground=LINE,
+                           highlightcolor=ACCENT, padx=8, pady=8)
+        jql_text.insert("1.0", self.jql)
+        jql_text.pack(fill="x", pady=(4, 6))
+
+        tk.Label(wrap,
+                 text=("Tip: keep 'assignee = currentUser()' so it watches your own tickets. "
+                       "Add clauses to narrow it, e.g. project = ABC, or "
+                       'issuetype != "Local Project", or status != "On Hold".'),
+                 font=self.f_sub, bg=BG, fg=MUTED, wraplength=700, justify="left").pack(anchor="w")
+
+        test_result = tk.Label(wrap, text="", font=self.f_sub, bg=BG, fg=MUTED,
+                               wraplength=700, justify="left")
+        test_row = tk.Frame(wrap, bg=BG)
+        test_row.pack(fill="x", pady=(10, 0))
+        self.flat_button(test_row, "Test query",
+                         lambda: self.test_query(jql_text, test_result),
+                         bg=CARD, fg=TEXT, hover=CARD_HL).pack(side="left")
+        test_result.pack(anchor="w", pady=(8, 16))
+
+        # numeric settings
+        nums = tk.Frame(wrap, bg=BG)
+        nums.pack(fill="x")
+
+        col1 = tk.Frame(nums, bg=BG)
+        col1.pack(side="left", padx=(0, 40))
+        tk.Label(col1, text="Stale after (days of no comment)",
+                 font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w")
+        days_var = tk.StringVar(value=str(self.stale_days))
+        self.entry(col1, days_var, width=8).pack(anchor="w", ipady=4, pady=(4, 0))
+
+        col2 = tk.Frame(nums, bg=BG)
+        col2.pack(side="left")
+        tk.Label(col2, text="Auto-refresh every (minutes)",
+                 font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w")
+        min_var = tk.StringVar(value=str(self.refresh_minutes))
+        self.entry(col2, min_var, width=8).pack(anchor="w", ipady=4, pady=(4, 0))
+
+        col3 = tk.Frame(nums, bg=BG)
+        col3.pack(side="left", padx=(40, 0))
+        tk.Label(col3, text="Mute button hides a ticket for",
+                 font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w")
+        mute_var = tk.IntVar(value=self.mute_days if self.mute_days in (1, 3, 5) else 1)
+        mute_row = tk.Frame(col3, bg=BG)
+        mute_row.pack(anchor="w", pady=(4, 0))
+        for d in (1, 3, 5):
+            tk.Radiobutton(
+                mute_row, text=f"{d} day{'s' if d != 1 else ''}", value=d,
+                variable=mute_var, font=self.f_sub, bg=BG, fg=TEXT,
+                selectcolor=FIELD_BG, activebackground=BG, activeforeground=TEXT,
+                borderwidth=0, highlightthickness=0).pack(side="left", padx=(0, 8))
+
+        err = tk.Label(wrap, text="", font=self.f_sub, bg=BG, fg=DANGER)
+        err.pack(anchor="w", pady=(16, 0))
+
+        actions = tk.Frame(wrap, bg=BG)
+        actions.pack(fill="x", pady=(8, 0))
+        self.flat_button(actions, "Save",
+                         lambda: self.save_settings_action(site_var, jql_text, days_var,
+                                                           min_var, mute_var, err)
+                         ).pack(side="left")
+        self.flat_button(actions, "Reset to default",
+                         lambda: self.reset_settings(jql_text, days_var, min_var, mute_var),
+                         bg=CARD, fg=MUTED, hover=CARD_HL).pack(side="left", padx=(10, 0))
+
+    def test_query(self, jql_widget, result_label):
+        jql = jql_widget.get("1.0", "end-1c").strip()
+        if not jql:
+            result_label.config(text="Enter a query first.", fg=DANGER)
+            return
+        if not (self.email and self.token):
+            result_label.config(text="Sign in first.", fg=DANGER)
+            return
+        result_label.config(text="Testing...", fg=MUTED)
+        self.root.update_idletasks()
+        try:
+            r = run_search(self.site, self.email, self.token, jql, ["summary"], max_results=100)
+            if r.status_code != 200:
+                result_label.config(text=f"Jira rejected it: {r.text[:140]}", fg=DANGER)
+                return
+            n = len(r.json().get("issues", []))
+            cap = "+" if n >= 100 else ""
+            result_label.config(
+                text=f"Matches {n}{cap} ticket(s). Staleness is then judged on their comments.",
+                fg=GOOD)
+        except Exception as e:
+            result_label.config(text=f"Error: {e}", fg=DANGER)
+
+    def save_settings_action(self, site_var, jql_widget, days_var, min_var, mute_var, err):
+        jql = jql_widget.get("1.0", "end-1c").strip()
+        if not jql:
+            err.config(text="The query cannot be empty.")
+            return
+        new_site = normalize_site(site_var.get())
+        if not new_site:
+            err.config(text="The Jira site cannot be empty.")
+            return
+        try:
+            days = max(0, int(days_var.get().strip()))
+            minutes = max(1, int(min_var.get().strip()))
+        except ValueError:
+            err.config(text="Days and minutes must be whole numbers.")
+            return
+        mute_days = mute_var.get() if mute_var.get() in (1, 3, 5) else 1
+        self.jql, self.stale_days, self.refresh_minutes = jql, days, minutes
+        self.mute_days = mute_days
+        save_settings({"jql": jql, "stale_days": days, "refresh_minutes": minutes,
+                       "mute_days": mute_days, "sound_on": self.sound_on})
+
+        # if the site changed, the current login no longer applies -> sign out
+        if new_site != self.site:
+            self.site = new_site
+            clear_creds()
+            self.email = self.token = None
+            self.my_id = ""
+            self.first_load = True
+            self.prev_keys = set()
+            self.update_tray(0)
+            self.show_login()
+            return
+
+        self.first_load = True
+        self.prev_keys = set()
+        self.show_main()
+
+    def reset_settings(self, jql_widget, days_var, min_var, mute_var):
+        jql_widget.delete("1.0", "end")
+        jql_widget.insert("1.0", DEFAULT_JQL)
+        days_var.set(str(DEFAULT_STALE_DAYS))
+        min_var.set(str(DEFAULT_REFRESH_MIN))
+        mute_var.set(DEFAULT_MUTE_DAYS)
+
+    # -- main ---------------------------------------------------------
+    def show_main(self):
+        self.clear_root()
+        self.root.unbind("<Return>")
+
+        header = tk.Frame(self.root, bg=BG)
+        header.pack(fill="x", padx=24, pady=(20, 0))
+        left = tk.Frame(header, bg=BG)
+        left.pack(side="left")
+        tk.Label(left, text="Stale tickets", font=self.f_title, bg=BG, fg=TEXT).pack(anchor="w")
+        tk.Label(left, text=f"No comment in {self.stale_days}+ day(s)  ·  {self.email}",
+                 font=self.f_sub, bg=BG, fg=MUTED).pack(anchor="w", pady=(2, 0))
+        self.flat_button(header, "Logout", self.logout,
+                         bg=CARD, fg=MUTED, hover=CARD_HL).pack(side="right")
+        self.flat_button(header, "Settings", self.show_settings,
+                         bg=CARD, fg=MUTED, hover=CARD_HL).pack(side="right", padx=(0, 8))
+        self.sound_btn = self.flat_button(header, self._sound_label(), self.toggle_sound,
+                                          bg=CARD, fg=MUTED, hover=CARD_HL)
+        self.sound_btn.pack(side="right", padx=(0, 8))
+
+        bar = tk.Frame(self.root, bg=BG)
+        bar.pack(fill="x", padx=24, pady=(14, 0))
+        self.refresh_btn = self.flat_button(bar, "Refresh", self.do_refresh)
+        self.refresh_btn.pack(side="left")
+        self.status = tk.Label(bar, text="Loading...", font=self.f_sub, bg=BG, fg=MUTED)
+        self.status.pack(side="left", padx=(14, 0))
+
+        # apple tally: lights up and dings when a stale ticket gets answered
+        apple_wrap = tk.Frame(bar, bg=BG)
+        apple_wrap.pack(side="right")
+        tk.Label(apple_wrap, text="cleared", font=self.f_sub, bg=BG, fg=MUTED).pack(
+            side="right", padx=(4, 0))
+        self.count_label = tk.Label(apple_wrap, text=str(self.tackled),
+                                    font=self.f_score, bg=BG, fg=GOOD)
+        self.count_label.pack(side="right", padx=(8, 2))
+        self._build_apple(apple_wrap)
+
+        tk.Frame(self.root, bg=LINE, height=1).pack(fill="x", padx=24, pady=(14, 0))
+
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(fill="both", expand=True, padx=18, pady=(10, 18))
+        canvas = tk.Canvas(body, bg=BG, highlightthickness=0)
+        scroll = ttk.Scrollbar(body, orient="vertical", command=canvas.yview,
+                               style=self._scroll_style())
+        self.list_inner = tk.Frame(canvas, bg=BG)
+        self.list_inner.bind("<Configure>",
+                             lambda e: canvas.configure(scrollregion=canvas.bbox("all")))
+        win = canvas.create_window((0, 0), window=self.list_inner, anchor="nw")
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win, width=e.width))
+        canvas.configure(yscrollcommand=scroll.set)
+        canvas.pack(side="left", fill="both", expand=True)
+        scroll.pack(side="right", fill="y")
+        canvas.bind_all("<MouseWheel>",
+                        lambda e: canvas.yview_scroll(int(-e.delta / 120), "units"))
+
+        self.do_refresh()
+
+    def render(self, tickets):
+        if self.list_inner is None:
+            return
+        for w in self.list_inner.winfo_children():
+            w.destroy()
+
+        if not tickets:
+            box = tk.Frame(self.list_inner, bg=BG)
+            box.pack(fill="both", expand=True, pady=60)
+            tk.Label(box, text="All clear", font=self.f_big, bg=BG, fg=GOOD).pack()
+            tk.Label(box, text="Nothing has gone quiet. Nice.",
+                     font=self.f_sub, bg=BG, fg=MUTED).pack(pady=(4, 0))
+            return
+
+        for t in tickets:
+            self.make_card(t)
+
+    def make_card(self, t):
+        label, chip_fg, chip_bg = age_style(t["days"])
+        row = tk.Frame(self.list_inner, bg=BG)
+        row.pack(fill="x", padx=6, pady=4)
+        tk.Frame(row, bg=chip_fg, width=3).pack(side="left", fill="y")
+
+        card = tk.Frame(row, bg=CARD, cursor="hand2")
+        card.pack(side="left", fill="both", expand=True)
+        pad = tk.Frame(card, bg=CARD)
+        pad.pack(fill="x", padx=16, pady=12)
+
+        top = tk.Frame(pad, bg=CARD)
+        top.pack(fill="x")
+        key = tk.Label(top, text=t["key"], font=self.f_key, bg=CARD, fg=ACCENT)
+        key.pack(side="left")
+        chip = tk.Label(top, text=f" {label} - {t['days']}d ", font=self.f_chip,
+                        bg=chip_bg, fg=chip_fg, padx=6, pady=3)
+        chip.pack(side="left", padx=(10, 0))
+        status = tk.Label(top, text=t["status"].upper(), font=self.f_chip, bg=CARD, fg=MUTED)
+        status.pack(side="right")
+
+        summary = tk.Label(pad, text=t["summary"], font=self.f_body, bg=CARD, fg=TEXT,
+                           anchor="w", justify="left", wraplength=600)
+        summary.pack(fill="x", pady=(8, 2))
+
+        meta = tk.Frame(pad, bg=CARD)
+        meta.pack(fill="x", pady=(4, 0))
+        waiting = tk.Label(meta, text=f"{t['waiting']} · {t['days']}d ago",
+                           font=self.f_sub, bg=CARD, fg=MUTED)
+        waiting.pack(side="left")
+
+        mute_b = self.mini_button(meta, "Mute", lambda: self.mute_ticket(t["key"]))
+        mute_b.pack(side="right")
+        copy_b = self.mini_button(meta, "Copy ticket #", None)
+        copy_b.bind("<Button-1>", lambda e: self.copy_key(t["key"], copy_b))
+        copy_b.pack(side="right", padx=(0, 4))
+
+        tinted = [card, pad, top, key, status, summary, meta, waiting]
+
+        def enter(_e, ws=tinted):
+            for w in ws:
+                w.configure(bg=CARD_HL)
+
+        def leave(_e, ws=tinted):
+            for w in ws:
+                w.configure(bg=CARD)
+
+        def click(_e, url=t["url"]):
+            webbrowser.open(url)
+
+        for w in [card, pad, top, key, status, summary, waiting]:
+            w.bind("<Enter>", enter)
+            w.bind("<Leave>", leave)
+            w.bind("<Button-1>", click)
+        chip.bind("<Button-1>", click)
+
+    # -- apple tally --------------------------------------------------
+    def _draw_apple(self, lit=False):
+        c = self.apple_canvas
+        if c is None:
+            return
+        try:
+            c.delete("all")
+            c.create_line(15, 9, 15, 5, fill="#7a5230", width=2)          # stem
+            c.create_oval(15, 3, 22, 9, fill="#5cb85c", outline="")        # leaf
+            body = "#ff5b47" if lit else "#c0392b"
+            self.apple_body = c.create_oval(5, 9, 26, 28, fill=body, outline="")
+            if lit:
+                c.create_oval(3, 7, 28, 30, outline="#ffd24d", width=2)    # glow ring
+        except Exception:
+            pass
+
+    def _build_apple(self, parent):
+        """Prefer apple.gif; fall back to a drawn apple if it can't be loaded."""
+        frames = self._load_gif_frames()
+        if frames:
+            self.apple_frames = frames
+            self.apple_rest = frames[0]
+            self.apple_glow = self._brighten()
+            self.apple_label = tk.Label(parent, image=self.apple_rest, bg=BG)
+            self.apple_label.pack(side="right")
+        else:
+            self.apple_canvas = tk.Canvas(parent, width=30, height=30, bg=BG,
+                                          highlightthickness=0)
+            self.apple_canvas.pack(side="right")
+            self._draw_apple(False)
+
+    def _score_image_name(self):
+        # milestones, highest first
+        tiers = [
+            (100, "toasts.png"),
+            (75, "toasty.png"),
+            (50, "toast-with-orangejam.png"),
+            (25, "toast-with-jam.png"),
+            (0, "toast.png"),
+        ]
+        for threshold, name in tiers:
+            if self.tackled >= threshold:
+                return name
+        return "toast.png"
+
+    def _load_gif_frames(self):
+        try:
+            from PIL import Image as PImage, ImageSequence, ImageTk
+        except Exception:
+            return None
+        try:
+            src = PImage.open(resource_path(self._score_image_name()))
+        except Exception:
+            return None
+        frames = []
+        try:
+            for i, frame in enumerate(ImageSequence.Iterator(src)):
+                im = frame.convert("RGBA")
+                h = 44
+                w = max(1, int(im.width * h / im.height))
+                im = im.resize((w, h), PImage.LANCZOS)
+                if i == 0:
+                    self._pil_frame0 = im
+                frames.append(ImageTk.PhotoImage(im))
+        except Exception:
+            return None
+        return frames or None
+
+    def _brighten(self):
+        try:
+            from PIL import ImageEnhance, ImageTk
+            bright = ImageEnhance.Brightness(self._pil_frame0).enhance(1.7)
+            return ImageTk.PhotoImage(bright)
+        except Exception:
+            return self.apple_rest
+
+    def flash_apple(self, n):
+        before = self._score_image_name()
+        self.tackled += n
+        save_tackled(self.tackled)
+        if self.count_label:
+            try:
+                self.count_label.config(text=str(self.tackled))
+            except Exception:
+                pass
+        # swap the image if we just crossed the 25-point milestone
+        if self.apple_label and self._score_image_name() != before:
+            frames = self._load_gif_frames()
+            if frames:
+                self.apple_frames = frames
+                self.apple_rest = frames[0]
+                self.apple_glow = self._brighten()
+                try:
+                    self.apple_label.config(image=self.apple_rest)
+                except Exception:
+                    pass
+        self.play_coin()
+        self._shine_apple()
+
+    def _shine_apple(self):
+        if self.apple_label:
+            if len(self.apple_frames) > 1:
+                self._play_frames(0)      # animated gif: run it once
+            else:
+                self._pulse(0)            # static gif: brightness pulse
+        elif self.apple_canvas:
+            self._draw_apple(True)
+            self.root.after(1000, lambda: self._draw_apple(False))
+
+    def _play_frames(self, i):
+        try:
+            if i < len(self.apple_frames):
+                self.apple_label.config(image=self.apple_frames[i])
+                self.root.after(80, lambda: self._play_frames(i + 1))
+            else:
+                self.apple_label.config(image=self.apple_rest)
+        except Exception:
+            pass
+
+    def _pulse(self, step):
+        seq = [self.apple_glow, self.apple_rest, self.apple_glow, self.apple_rest]
+        try:
+            if step < len(seq):
+                self.apple_label.config(image=seq[step])
+                self.root.after(140, lambda: self._pulse(step + 1))
+        except Exception:
+            pass
+
+    def _sound_label(self):
+        return "Sound: on" if self.sound_on else "Sound: off"
+
+    def toggle_sound(self):
+        self.sound_on = not self.sound_on
+        # persist alongside the other settings
+        s = load_settings()
+        s["sound_on"] = self.sound_on
+        save_settings({"jql": self.jql, "stale_days": self.stale_days,
+                       "refresh_minutes": self.refresh_minutes,
+                       "mute_days": self.mute_days, "sound_on": self.sound_on})
+        if getattr(self, "sound_btn", None):
+            self.sound_btn.config(text=self._sound_label())
+
+    def play_coin(self):
+        if not self.sound_on:
+            return
+        def run():
+            try:
+                import ctypes
+                mci = ctypes.windll.winmm.mciSendStringW
+                path = resource_path("coin.mp3")
+                mci("close coinsnd", None, 0, None)
+                if mci(f'open "{path}" type mpegvideo alias coinsnd', None, 0, None) == 0:
+                    mci("play coinsnd from 0", None, 0, None)
+                    return
+            except Exception:
+                pass
+            # fallback if the mp3 can't be played
+            try:
+                import winsound
+                winsound.Beep(880, 90)
+                winsound.Beep(1245, 130)
+            except Exception:
+                pass
+        threading.Thread(target=run, daemon=True).start()
+
+    # -- actions ------------------------------------------------------
+    def copy_key(self, key, widget):
+        self.root.clipboard_clear()
+        self.root.clipboard_append(key)
+        widget.config(text="copied")
+        self.root.after(1200, lambda: widget.config(text="Copy ticket #"))
+
+    def mute_ticket(self, key):
+        snoozes = load_snoozes()
+        until = datetime.now() + timedelta(days=self.mute_days)
+        snoozes[key] = until.isoformat()
+        save_snoozes(snoozes)
+        self.last_tickets = [t for t in self.last_tickets if t["key"] != key]
+        self.render(self.last_tickets)
+        self.update_tray(len(self.last_tickets))
+        if self.status:
+            d = self.mute_days
+            self.status.config(
+                text=f"{len(self.last_tickets)} stale  ·  {key} muted for {d} day"
+                     f"{'s' if d != 1 else ''}")
+
+    # -- refresh plumbing ---------------------------------------------
+    def do_refresh(self):
+        if self.loading or not (self.email and self.token):
+            return
+        self.loading = True
+        if self.refresh_btn:
+            self.refresh_btn.config(text="Refreshing...")
+        if self.status:
+            self.status.config(text="Fetching from Jira...")
+        threading.Thread(target=self.fetch_worker, daemon=True).start()
+
+    def fetch_worker(self):
+        try:
+            data = fetch_stale(self.site, self.email, self.token, self.my_id, self.jql, self.stale_days)
+            self.results_q.put(("ok", data))
+        except requests.HTTPError as e:
+            self.results_q.put(("err", f"HTTP {e.response.status_code}"))
+        except Exception as e:
+            self.results_q.put(("err", str(e)))
+
+    def poll(self):
+        try:
+            while True:
+                cmd = self.cmd_q.get_nowait()
+                if cmd == "show":
+                    self.show_window()
+                elif cmd == "refresh":
+                    self.do_refresh()
+                elif cmd == "quit":
+                    self.quit_app()
+                    return
+        except queue.Empty:
+            pass
+
+        try:
+            kind, payload = self.results_q.get_nowait()
+        except queue.Empty:
+            pass
+        else:
+            self.loading = False
+            if self.refresh_btn:
+                self.refresh_btn.config(text="Refresh")
+            if kind == "ok":
+                self.handle_results(payload)
+            elif self.status:
+                self.status.config(text=f"Error: {payload}")
+                if str(payload).startswith("HTTP 401"):
+                    self.status.config(text="Auth failed. Logout and sign in again.")
+
+        self.root.after(150, self.poll)
+
+    def handle_results(self, tickets):
+        snoozes = load_snoozes()
+        muted, changed = active_snoozes(snoozes, datetime.now())
+        if changed:
+            save_snoozes(snoozes)
+
+        visible = [t for t in tickets if t["key"] not in muted]
+        self.last_tickets = visible
+
+        keys = {t["key"] for t in visible}
+        if not self.first_load:
+            new = [t for t in visible if t["key"] not in self.prev_keys]
+            self.notify_new(new)
+            # tickets that left the stale list for real (answered, not muted)
+            resolved = self.prev_keys - keys - muted
+            if resolved:
+                self.flash_apple(len(resolved))
+        self.prev_keys = keys
+        self.first_load = False
+
+        self.render(visible)
+        self.update_tray(len(visible))
+        if self.status:
+            extra = f"  ·  {len(muted)} muted" if muted else ""
+            self.status.config(
+                text=f"{len(visible)} stale  ·  updated {datetime.now():%H:%M:%S}{extra}")
+
+    def schedule_auto(self):
+        self.root.after(self.refresh_minutes * 60 * 1000, self.auto_refresh)
+
+    def auto_refresh(self):
+        self.do_refresh()
+        self.schedule_auto()
+
+    # -- window / lifecycle -------------------------------------------
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.root.focus_force()
+
+    def on_close(self):
+        if self.tray:
+            self.root.withdraw()
+        else:
+            self.quit_app()
+
+    def logout(self):
+        clear_creds()
+        self.email = self.token = None
+        self.my_id = ""
+        self.first_load = True
+        self.prev_keys = set()
+        self.update_tray(0)
+        self.show_login()
+
+    def quit_app(self):
+        if self.tray:
+            try:
+                self.tray.stop()
+            except Exception:
+                pass
+        self.root.destroy()
+
+
+def main():
+    # Tell Windows this is its own app, so the taskbar uses our icon
+    # instead of falling back to the Python/Tk feather.
+    try:
+        import ctypes
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID("StaleTickets")
+    except Exception:
+        pass
+
+    root = tk.Tk()
+    App(root)
+    root.mainloop()
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()
